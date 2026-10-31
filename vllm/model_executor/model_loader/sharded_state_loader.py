@@ -209,14 +209,12 @@ class ShardedStateLoader(BaseModelLoader):
             )
         if not filepaths:
             # TODO: support un-sharded checkpoints too
+            # [1030 rebase] 上游这里用了 Python 3.12+ 的多行 f-string 表达式语法(PEP 701)；
+            # 本机解释器是 Python 3.11.15，会报 "unterminated string literal"。
+            # 先拼接路径再格式化，语义完全不变。
+            missing_path = os.path.join(local_model_path, rendered_pattern)
             raise ValueError(
-                f"Could not find checkpoint files "
-                f"'{
-                    os.path.join(
-                        local_model_path,
-                        rendered_pattern,
-                    )
-                }', "
+                f"Could not find checkpoint files '{missing_path}', "
                 f"only pre-sharded checkpoints are currently supported!"
             )
         state_dict = self._filter_subtensors(model.state_dict())
