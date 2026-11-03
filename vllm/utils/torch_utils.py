@@ -929,6 +929,15 @@ def get_accelerator_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tens
         return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
     elif current_platform.is_cuda_alike():
         return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
+    elif current_platform.device_name == "npu":
+        # [1102 Engram] Ascend 没有 CUDA 的 get_cuda_view_from_cpu_tensor：
+        # 主机页必须先 aclrtHostRegister 才能被 NPU 内核按设备地址访问，
+        # 再用 torch_npu 的建张量接口构造别名视图（实现见
+        # vllm/utils/npu_host_register.py）。Engram cpu_offload / UVA
+        # offloader 都走这里。
+        from vllm.utils.npu_host_register import get_npu_view_from_cpu_tensor
+
+        return get_npu_view_from_cpu_tensor(cpu_tensor)
     else:
         raise ValueError(
             f"`get_accelerator_view_from_cpu_tensor` is currently "

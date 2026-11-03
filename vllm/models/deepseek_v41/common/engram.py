@@ -810,16 +810,26 @@ class DPSharedEngramStorage:
                 owner = np.frombuffer(mapping, dtype=np.uint8)
                 pointer = owner.ctypes.data
                 tensor = torch.from_numpy(owner)
-                result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-                if result.value != 0:
-                    raise RuntimeError(f"cudaHostRegister failed: {result}")
+                # [1102 Engram] Ascend 没有 cudaHostRegister：改用 aclrtHostRegister
+                # （见 vllm/utils/npu_host_register.py）。注册后主机页可被 NPU 内核
+                # 按设备地址访问；helper 会强引用 owner，防止 mmap 提前释放。
+                from vllm.platforms import current_platform
+
+                if current_platform.device_name == "npu":
+                    from vllm.utils.npu_host_register import register_host_memory
+
+                    register_host_memory(pointer, num_bytes, owner=tensor)
+                else:
+                    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
+                    if result.value != 0:
+                        raise RuntimeError(f"cudaHostRegister failed: {result}")
+                    # The UVA helper otherwise allocates a private pinned copy.
+                    if not tensor.is_pinned():
+                        raise RuntimeError(
+                            "cudaHostRegister did not pin the shared Engram mapping"
+                        )
                 finalizer = weakref.finalize(owner, self._unregister, mapping, pointer)
                 finalizer.atexit = False  # type: ignore[misc]
-                # The UVA helper otherwise allocates a private pinned copy.
-                if not tensor.is_pinned():
-                    raise RuntimeError(
-                        "cudaHostRegister did not pin the shared Engram mapping"
-                    )
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
 
@@ -843,10 +853,18 @@ class DPSharedEngramStorage:
     @staticmethod
     def _unregister(mapping: mmap.mmap, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
-        # Keep its mmap alive until CUDA has released the registration.
-        result = torch.cuda.cudart().cudaHostUnregister(pointer)
-        if result.value != 0:
-            logger.warning("Engram cudaHostUnregister failed: %s", result)
+        # Keep its mmap alive until the accelerator has released the registration.
+        # [1102 Engram] NPU 用 aclrtHostUnregister，CUDA 保持原路径。
+        from vllm.platforms import current_platform
+
+        if current_platform.device_name == "npu":
+            from vllm.utils.npu_host_register import unregister_host_memory
+
+            unregister_host_memory(pointer)
+        else:
+            result = torch.cuda.cudart().cudaHostUnregister(pointer)
+            if result.value != 0:
+                logger.warning("Engram cudaHostUnregister failed: %s", result)
 
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
@@ -920,22 +938,35 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     owner[:: mmap.PAGESIZE] = 0
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-    if result.value != 0:
-        logger.warning(
-            "Engram cudaHostRegister failed (%s); using pinned memory.", result
-        )
-        return None
+    # [1102 Engram] 按平台选择注册接口：NPU 走 aclrtHostRegister，
+    # CUDA 保持 cudaHostRegister。失败时沿用原来的 pinned-memory 回退。
+    from vllm.platforms import current_platform
+
+    if current_platform.device_name == "npu":
+        from vllm.utils.npu_host_register import register_host_memory
+
+        try:
+            register_host_memory(pointer, num_bytes, owner=tensor)
+        except RuntimeError as exc:
+            logger.warning("Engram aclrtHostRegister failed (%s); using pinned memory.", exc)
+            return None
+    else:
+        result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
+        if result.value != 0:
+            logger.warning(
+                "Engram cudaHostRegister failed (%s); using pinned memory.", result
+            )
+            return None
+        if not tensor.is_pinned():
+            logger.warning(
+                "CUDA did not recognize Engram registration; using pinned memory."
+            )
+            return None
     # Tensor views retain owner; its finalizer retains mapping until unregister.
     finalizer = weakref.finalize(
         owner, DPSharedEngramStorage._unregister, mapping, pointer
     )
     finalizer.atexit = False  # type: ignore[misc]
-    if not tensor.is_pinned():
-        logger.warning(
-            "CUDA did not recognize Engram registration; using pinned memory."
-        )
-        return None
     return tensor
 
 
