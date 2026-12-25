@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import os
 import queue
 import sys
 import uuid
@@ -1169,11 +1170,20 @@ class AsyncMPClient(MPClient):
         ) = getattr(self.__class__, "eep_process_engine_core_notification", None)
 
         async def process_outputs_socket():
+            streams = None
             try:
+                if os.environ.get("DSV41_CHECKED_OUTPUT") == "1":
+                    from vllm.v1.engine.dsv41_output import Receiver
+
+                    streams = Receiver(decoder)
+                    streams.start(output_socket, resources.validate_alive)
                 while True:
-                    frames = await output_socket.recv_multipart(copy=False)
-                    resources.validate_alive(frames)
-                    outputs: EngineCoreOutputs = decoder.decode(frames)
+                    if streams is None:
+                        frames = await output_socket.recv_multipart(copy=False)
+                        resources.validate_alive(frames)
+                        outputs: EngineCoreOutputs = decoder.decode(frames)
+                    else:
+                        outputs = await streams.next()
                     if outputs.utility_output:
                         if (
                             outputs.utility_output.call_id == EEP_NOTIFICATION_CALL_ID
@@ -1219,6 +1229,9 @@ class AsyncMPClient(MPClient):
                 outputs_queue.put_nowait(e)
             except asyncio.CancelledError:
                 outputs_queue.put_nowait(EngineDeadError())
+            finally:
+                if streams is not None:
+                    await streams.close()
 
         resources.output_queue_task = asyncio.create_task(
             process_outputs_socket(), name="EngineCoreOutputQueueTask"
@@ -1245,6 +1258,14 @@ class AsyncMPClient(MPClient):
             engine = self.core_engine
 
         message = (request_type.value, *self.encoder.encode(request))
+        if (
+            request_type == EngineCoreRequestType.ADD
+            and os.environ.get("DSV41_CHECKED_ADD") == "1"
+        ):
+            from vllm.v1.engine.dsv41_output import protect_utility
+
+            # One message, three integrity-checked copies. Never re-submit the request.
+            message = (message[0], protect_utility(message[1:]))
         return self._send_input_message(message, engine)
 
     def _send_input_message(
@@ -1286,6 +1307,10 @@ class AsyncMPClient(MPClient):
             EngineCoreRequestType.UTILITY.value,
             *self.encoder.encode((self.client_index, call_id, method, args)),
         )
+        if os.environ.get("DSV41_CHECKED_UTILITY") == "1":
+            from vllm.v1.engine.dsv41_output import protect_utility
+
+            message = (message[0], protect_utility(message[1:]))
         await self._send_input_message(message, engine)
         self._ensure_output_queue_task()
         return await future

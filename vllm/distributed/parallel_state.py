@@ -2034,6 +2034,7 @@ def _engram_dp_shard_size(
     world_size: int,
     data_parallel_size: int,
     replica_size: int,
+    hash_heads: int | None = None,
 ) -> int:
     """Size of DP shards aligned with complete replicas and node boundaries."""
     node_count = get_node_count()
@@ -2042,6 +2043,11 @@ def _engram_dp_shard_size(
         return 1
     # Shards must divide both the DP group and each node's replica count.
     shard_size = gcd(data_parallel_size, replicas_per_node)
+    if hash_heads is not None:
+        # Keep whole hash heads on each shard (e.g. 24 heads on 16 ranks).
+        if hash_heads <= 0:
+            raise ValueError("Engram must have at least one hash head")
+        shard_size = gcd(shard_size, hash_heads)
     if shard_size == 1 or node_count == 1:
         return shard_size
     ranks_per_node = replicas_per_node * replica_size
@@ -2190,12 +2196,19 @@ def initialize_model_parallel(
         and config.model_config.architecture == "DeepseekV41ForCausalLM"
         and not enable_elastic_ep
     ):
+        hash_heads = None
+        # Only size explicit head-sharded tables. Shared or auto placement
+        # can use every local replica even when head counts do not divide it.
+        if engram_config.dp_shared_memory is False and tensor_model_parallel_size == 1:
+            text = config.model_config.hf_text_config
+            hash_heads = (text.engram_max_ngram_size - 1) * text.engram_n_heads
         engram_dp_size = _engram_dp_shard_size(
             world_size,
             data_parallel_size,
             tensor_model_parallel_size
             * pipeline_model_parallel_size
             * prefill_context_model_parallel_size,
+            hash_heads=hash_heads,
         )
     if engram_dp_size > 1:
         group_ranks = (

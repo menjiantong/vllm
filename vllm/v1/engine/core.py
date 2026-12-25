@@ -1886,6 +1886,10 @@ class EngineCoreProc(EngineCore):
                     # Deserialize the request data.
                     request: Any
                     if request_type == EngineCoreRequestType.ADD:
+                        if os.environ.get("DSV41_CHECKED_ADD") == "1":
+                            from vllm.v1.engine.dsv41_output import recover_add
+
+                            data_frames = recover_add(data_frames, self.engine_index)
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
                         try:
                             request = self.preprocess_add_request(req)
@@ -1898,6 +1902,12 @@ class EngineCoreProc(EngineCore):
                             self._handle_request_preproc_error(req)
                             continue
                     elif request_type == EngineCoreRequestType.UTILITY:
+                        if os.environ.get("DSV41_CHECKED_UTILITY") == "1":
+                            from vllm.v1.engine.dsv41_output import recover_utility
+
+                            data_frames = recover_utility(
+                                data_frames, self.engine_index
+                            )
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
                         if method == FT_UTILITY_METHOD:
@@ -1924,6 +1934,16 @@ class EngineCoreProc(EngineCore):
         """Output socket IO thread."""
         # Msgpack serialization encoding.
         encoder = MsgpackEncoder()
+        stream = None
+        if os.environ.get("DSV41_CHECKED_OUTPUT") == "1":
+            from vllm.v1.engine.dsv41_output import Producer
+
+            if len(output_paths) != 1:
+                raise ValueError("Checked TP1 output requires one async frontend")
+            stream = Producer(engine_index)
+            verifier = MsgpackDecoder(EngineCoreOutputs)
+            sequence = 0
+
         # Send buffers to reuse.
         reuse_buffers: list[bytearray] = []
         # Payload buffers that can't be reused yet because zmq may still be
@@ -1967,6 +1987,22 @@ class EngineCoreProc(EngineCore):
                     # which will be very small.
                     assert coord_socket is not None
                     coord_socket.send_multipart(encoder.encode(outputs))
+                    continue
+
+                if stream is not None:
+                    try:
+                        if client_index != 0:
+                            raise ValueError("Unexpected TP1 output client")
+                        stream.publish(encoder, verifier, outputs, sequence)
+                    except Exception:
+                        logger.exception(
+                            "Source validation failed for engine %d sequence %d",
+                            engine_index,
+                            sequence,
+                        )
+                        sockets[0].send(EngineCoreProc.ENGINE_CORE_DEAD)
+                        raise
+                    sequence += 1
                     continue
 
                 # Reclaim buffers that zmq is finished with.
